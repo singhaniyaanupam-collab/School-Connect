@@ -1,0 +1,28 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "schools": {
+      "$schoolId": {
+        "liveBuses": {
+          "$busId": {
+            ".write": false,
+            ".read": "auth != null && ((auth.token.email === 'singhaniyaanupam@gmail.com' && auth.token.email_verified === true) || (auth.token.role === 'admin' && (auth.token.superAdmin === true || auth.token.schoolId === $schoolId)) || (auth.token.role === 'driver' && auth.token.schoolId === $schoolId && auth.token.assignedBusId === $busId) || root.child('schools').child($schoolId).child('parentBusAccess').child(auth.uid).child($busId).val() === true)"
+          }
+        },
+        "sourceStates": {
+          "$busId": {
+            ".write": false,
+            ".read": "auth != null && ((auth.token.email === 'singhaniyaanupam@gmail.com' && auth.token.email_verified === true) || (auth.token.role === 'admin' && (auth.token.superAdmin === true || auth.token.schoolId === $schoolId)))"
+          }
+        },
+        "parentBusAccess": {
+          "$uid": {
+            ".write": false,
+            ".read": "auth != null && auth.uid === $uid"
+          }
+        }
+      }
+    }
+  }
+}

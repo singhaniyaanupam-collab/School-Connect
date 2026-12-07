@@ -1,0 +1,6 @@
+{
+  "name": "ST. John's School",
+  "description": "Complete School Management System for ST. John's School with Parent, Teacher, Accountant, and Super Admin portals powered by Firebase Firestore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

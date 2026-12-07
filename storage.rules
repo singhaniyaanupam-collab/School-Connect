@@ -1,0 +1,39 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return hasVerifiedEmail() && (
+        request.auth.token.email.lower() == 'singhaniyaanupam@gmail.com' ||
+        firestore.exists(/databases/ai-studio-android-schoolco-cea14945-d288-4d82-be8d-e28c9effd720/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    match /gallery/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && request.resource.size < 5 * 1024 * 1024;
+    }
+
+    match /students/{studentId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && request.resource.size < 5 * 1024 * 1024;
+    }
+
+    match /notices/{noticeId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && request.resource.size < 10 * 1024 * 1024;
+    }
+
+    match /submissions/{studentId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.resource.size < 10 * 1024 * 1024;
+    }
+  }
+}

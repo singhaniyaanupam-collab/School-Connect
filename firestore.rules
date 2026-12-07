@@ -1,0 +1,1022 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HELPERS ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-@.]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+             request.auth.token.email is string &&
+             request.auth.token.email_verified == true;
+    }
+
+    function userEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function isBootstrappedAdmin() {
+      return hasVerifiedEmail() && userEmailLower() == 'singhaniyaanupam@gmail.com';
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        (!('schoolId' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.schoolId == '*')
+      );
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+             (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isSchoolAdminFor(schoolId) {
+      return isSuperAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        'schoolId' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.schoolId == schoolId
+      );
+    }
+
+    function callerSchoolId() {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+             'schoolId' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.schoolId is string &&
+             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.schoolId.size() > 0
+             ? get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.schoolId
+             : (
+               isSignedIn() &&
+               exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+               'schoolId' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+               get(/databases/$(database)/documents/users/$(request.auth.uid)).data.schoolId is string &&
+               get(/databases/$(database)/documents/users/$(request.auth.uid)).data.schoolId.size() > 0
+               ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.schoolId
+               : 'schoolconnect_main'
+             );
+    }
+
+    function isAuthorizedTeacher() {
+      return hasVerifiedEmail() &&
+             exists(/databases/$(database)/documents/teacherInvites/$(userEmailLower())) &&
+             get(/databases/$(database)/documents/teacherInvites/$(userEmailLower())).data.active == true;
+    }
+
+    function isAuthorizedAccountant() {
+      return hasVerifiedEmail() &&
+             exists(/databases/$(database)/documents/accountantInvites/$(userEmailLower())) &&
+             get(/databases/$(database)/documents/accountantInvites/$(userEmailLower())).data.active == true;
+    }
+
+    function isAuthorizedDriver() {
+      return hasVerifiedEmail() &&
+             exists(/databases/$(database)/documents/driverInvites/$(userEmailLower())) &&
+             get(/databases/$(database)/documents/driverInvites/$(userEmailLower())).data.active == true;
+    }
+
+    function isAuthorizedDriverForSchool(schoolId) {
+      return isAuthorizedDriver() &&
+             (
+               !('schoolId' in get(/databases/$(database)/documents/driverInvites/$(userEmailLower())).data) ||
+               get(/databases/$(database)/documents/driverInvites/$(userEmailLower())).data.schoolId == schoolId
+             );
+    }
+
+    function isSchoolId(data) {
+      return data.schoolId is string &&
+             isValidId(data.schoolId) &&
+             (isSuperAdmin() || isSchoolAdminFor(data.schoolId) || data.schoolId == callerSchoolId());
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidBoundedList(data, key, maxLen) {
+      return data[key] is list &&
+             data[key].size() <= maxLen &&
+             (data[key].size() == 0 || data[key][0] is string);
+    }
+
+    function isValidOptionalBoundedList(data, key, maxLen) {
+      return !(key in data) || isValidBoundedList(data, key, maxLen);
+    }
+
+    function isParentOf(data) {
+      return isSignedIn() && (
+        ('parentUids' in data && request.auth.uid in data.parentUids) ||
+        (hasVerifiedEmail() && 'parentEmail' in data && data.parentEmail is string && data.parentEmail == userEmailLower())
+      );
+    }
+
+    function isTeacherOf(data) {
+      return hasVerifiedEmail() && (
+        ('teacherEmails' in data && userEmailLower() in data.teacherEmails) ||
+        (
+          exists(/databases/$(database)/documents/teacherInvites/$(userEmailLower())) &&
+          get(/databases/$(database)/documents/teacherInvites/$(userEmailLower())).data.active == true &&
+          'classId' in data &&
+          data.classId is string &&
+          data.classId in get(/databases/$(database)/documents/teacherInvites/$(userEmailLower())).data.assignedClassIds
+        )
+      );
+    }
+
+    // --- COLLECTION RULES ---
+
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(userId) &&
+                       isSignedIn() &&
+                       isValidString(incoming().uid, 1, 128) &&
+                       incoming().uid == userId &&
+                       isValidString(incoming().email, 3, 200) &&
+                       isValidOptionalString(incoming(), 'displayName', 120) &&
+                       isValidOptionalString(incoming(), 'schoolId', 128) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       incoming().keys().hasAll(['uid', 'email', 'createdAt']) &&
+                       incoming().keys().hasOnly(['uid', 'email', 'displayName', 'schoolId', 'createdAt']) &&
+                       (isSuperAdmin() || (isBootstrappedAdmin() && request.auth.uid == userId && incoming().email == userEmailLower()));
+      allow update: if false;
+      allow delete: if isSuperAdmin() && isValidId(userId) && request.auth.uid != userId;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       incoming().userId == userId &&
+                       isValidString(incoming().email, 3, 200) &&
+                       isValidString(incoming().displayName, 1, 120) &&
+                       isValidOptionalString(incoming(), 'phoneNumber', 30) &&
+                       isValidOptionalString(incoming(), 'schoolId', 128) &&
+                       isValidOptionalString(incoming(), 'assignedBusId', 128) &&
+                       incoming().role in ['parent', 'teacher', 'accountant', 'driver', 'admin'] &&
+                       isValidOptionalBoundedList(incoming(), 'assignedClassIds', 30) &&
+                       isValidOptionalBoundedList(incoming(), 'assignedSubjects', 30) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       incoming().keys().hasAll(['userId', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'email', 'displayName', 'phoneNumber', 'schoolId', 'assignedBusId', 'role', 'assignedClassIds', 'assignedSubjects', 'createdAt', 'updatedAt']) &&
+                       (
+                         isSuperAdmin() ||
+                         (isAdmin() && (!('schoolId' in incoming()) || isSchoolAdminFor(incoming().schoolId))) ||
+                         (request.auth.uid == userId && incoming().role == 'parent' && incoming().assignedClassIds.size() == 0 && incoming().assignedSubjects.size() == 0) ||
+                         (request.auth.uid == userId && isAuthorizedTeacher() && incoming().role == 'teacher') ||
+                         (request.auth.uid == userId && isAuthorizedAccountant() && incoming().role == 'accountant' && incoming().assignedClassIds.size() == 0 && incoming().assignedSubjects.size() == 0) ||
+                         (request.auth.uid == userId && isAuthorizedDriver() && incoming().role == 'driver' && incoming().assignedClassIds.size() == 0 && incoming().assignedSubjects.size() == 0)
+                       );
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidOptionalString(incoming(), 'schoolId', 128) &&
+                       isValidOptionalString(incoming(), 'assignedBusId', 128) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (
+                         (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'schoolId', 'assignedBusId', 'role', 'assignedClassIds', 'assignedSubjects', 'updatedAt'])) ||
+                         (isAdmin() && (!('schoolId' in existing()) || isSchoolAdminFor(existing().schoolId)) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'assignedBusId', 'role', 'assignedClassIds', 'assignedSubjects', 'updatedAt'])) ||
+                         (request.auth.uid == userId && isAuthorizedTeacher() && incoming().role == 'teacher' && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'assignedClassIds', 'assignedSubjects', 'phoneNumber', 'displayName', 'updatedAt'])) ||
+                         (request.auth.uid == userId && isAuthorizedAccountant() && incoming().role == 'accountant' && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'assignedClassIds', 'assignedSubjects', 'phoneNumber', 'displayName', 'updatedAt'])) ||
+                         (request.auth.uid == userId && isAuthorizedDriver() && incoming().role == 'driver' && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'assignedBusId', 'schoolId', 'phoneNumber', 'displayName', 'updatedAt'])) ||
+                         (request.auth.uid == userId && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'updatedAt']))
+                       );
+      allow delete: if isAdmin() && isValidId(userId);
+
+      match /readNotifications/{notifId} {
+        allow get, list: if isSignedIn() && request.auth.uid == userId;
+        allow create, update: if isSignedIn() &&
+                                 request.auth.uid == userId &&
+                                 isValidId(notifId) &&
+                                 isValidTimestamp(incoming().readAt) &&
+                                 incoming().keys().hasOnly(['readAt']);
+        allow delete: if isSignedIn() && request.auth.uid == userId;
+      }
+    }
+
+    match /teacherInvites/{inviteEmail} {
+      allow get: if isValidId(inviteEmail) &&
+                    (isAdmin() || (hasVerifiedEmail() && inviteEmail == userEmailLower()));
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+                       isValidId(inviteEmail) &&
+                       isValidString(incoming().email, 3, 200) &&
+                       incoming().email == inviteEmail &&
+                       isValidString(incoming().name, 1, 100) &&
+                       isValidString(incoming().teacherId, 1, 128) &&
+                       isValidBoundedList(incoming(), 'assignedClassIds', 30) &&
+                       isValidBoundedList(incoming(), 'assignedSubjects', 30) &&
+                       incoming().canPublishNotices is bool &&
+                       incoming().canManageExams is bool &&
+                       incoming().canApproveLeaves is bool &&
+                       incoming().active is bool &&
+                       isValidOptionalString(incoming(), 'photoData', 300050) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isValidId(inviteEmail) &&
+                       (
+                         (
+                           isAdmin() &&
+                           isValidString(incoming().email, 3, 200) &&
+                           incoming().email == inviteEmail &&
+                           isValidString(incoming().name, 1, 100) &&
+                           isValidString(incoming().teacherId, 1, 128) &&
+                           isValidBoundedList(incoming(), 'assignedClassIds', 30) &&
+                           isValidBoundedList(incoming(), 'assignedSubjects', 30) &&
+                           incoming().canPublishNotices is bool &&
+                           incoming().canManageExams is bool &&
+                           incoming().canApproveLeaves is bool &&
+                           incoming().active is bool &&
+                           isValidOptionalString(incoming(), 'photoData', 300050) &&
+                           isValidTimestamp(incoming().createdAt) &&
+                           isValidTimestamp(incoming().updatedAt)
+                         ) ||
+                         (
+                           hasVerifiedEmail() &&
+                           inviteEmail == userEmailLower() &&
+                           existing().active == true &&
+                           incoming().email == existing().email &&
+                           incoming().createdAt == existing().createdAt &&
+                           isValidOptionalString(incoming(), 'photoData', 300050) &&
+                           isValidTimestamp(incoming().updatedAt) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['photoData', 'updatedAt'])
+                         )
+                       );
+      allow delete: if isAdmin();
+    }
+
+    match /accountantInvites/{inviteEmail} {
+      allow get: if isValidId(inviteEmail) &&
+                    (isAdmin() || (hasVerifiedEmail() && inviteEmail == userEmailLower()));
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+                       isValidId(inviteEmail) &&
+                       isValidString(incoming().email, 3, 200) &&
+                       incoming().email == inviteEmail &&
+                       isValidString(incoming().name, 1, 100) &&
+                       isValidString(incoming().accountantId, 1, 128) &&
+                       incoming().active is bool &&
+                       isValidOptionalString(incoming(), 'photoData', 300050) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isAdmin() &&
+                       isValidId(inviteEmail) &&
+                       isValidString(incoming().email, 3, 200) &&
+                       incoming().email == inviteEmail &&
+                       isValidString(incoming().name, 1, 100) &&
+                       isValidString(incoming().accountantId, 1, 128) &&
+                       incoming().active is bool &&
+                       isValidOptionalString(incoming(), 'photoData', 300050) &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin();
+    }
+
+    match /schoolSettings/{settingId} {
+      allow get: if isSignedIn() && (resource == null || isSchoolId(resource.data));
+      allow list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isSchoolAdminFor(incoming().schoolId) &&
+                               isValidId(settingId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().schoolName, 2, 120) &&
+                               isValidOptionalString(incoming(), 'tagline', 160) &&
+                               isValidOptionalString(incoming(), 'welcomeMessage', 500) &&
+                               isValidOptionalString(incoming(), 'logoData', 300050) &&
+                               isValidOptionalString(incoming(), 'address', 240) &&
+                               isValidOptionalString(incoming(), 'contactPhone', 30) &&
+                               isValidOptionalString(incoming(), 'contactEmail', 120) &&
+                               isValidOptionalString(incoming(), 'website', 160) &&
+                               isValidString(incoming().currentSession, 2, 30) &&
+                               isValidBoundedList(incoming(), 'academicSessions', 15) &&
+                               incoming().homeworkSubmissionEnabled is bool &&
+                               isValidOptionalString(incoming(), 'razorpayKeyId', 80) &&
+                               isValidOptionalString(incoming(), 'upiId', 120) &&
+                               isValidOptionalString(incoming(), 'paymentQrData', 300050) &&
+                               incoming().gpsTrackingConfigured is bool &&
+                               (!('defaultGpsSourceMode' in incoming()) || incoming().defaultGpsSourceMode in ['DRIVER_ONLY', 'HARDWARE_ONLY', 'BOTH']) &&
+                               (!('defaultPrimaryGpsSource' in incoming()) || incoming().defaultPrimaryGpsSource in ['driver_phone', 'hardware_tracker']) &&
+                               (!('gpsFreshnessThresholdSec' in incoming()) || (incoming().gpsFreshnessThresholdSec is int && incoming().gpsFreshnessThresholdSec >= 10 && incoming().gpsFreshnessThresholdSec <= 600)) &&
+                               (!('mapsConfigured' in incoming()) || incoming().mapsConfigured is bool) &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isSuperAdmin();
+    }
+
+    match /gallery/{itemId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isAdmin() &&
+                               isValidId(itemId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().title, 1, 100) &&
+                               isValidOptionalString(incoming(), 'caption', 240) &&
+                               isValidString(incoming().imageData, 5, 300050) &&
+                               incoming().displayOrder is int && incoming().displayOrder >= 0 && incoming().displayOrder <= 1000 &&
+                               incoming().active is bool &&
+                               isValidString(incoming().createdByUid, 1, 128) &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(itemId);
+    }
+
+    match /classes/{classId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isAdmin() &&
+                               isValidId(classId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().name, 1, 40) &&
+                               isValidString(incoming().section, 1, 20) &&
+                               isValidOptionalString(incoming(), 'classTeacherId', 128) &&
+                               isValidOptionalString(incoming(), 'classTeacherName', 80) &&
+                               isValidBoundedList(incoming(), 'teacherEmails', 20) &&
+                               isValidBoundedList(incoming(), 'subjects', 30) &&
+                               isValidString(incoming().academicSession, 2, 20) &&
+                               isValidOptionalString(incoming(), 'roomNumber', 20) &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(classId);
+    }
+
+    match /teachers/{teacherId} {
+      allow get, list: if isAdmin() || (hasVerifiedEmail() && resource.data.email == userEmailLower());
+      allow create: if isAdmin() &&
+                       isValidId(teacherId) &&
+                       isValidOptionalString(incoming(), 'userId', 128) &&
+                       isValidString(incoming().email, 3, 200) &&
+                       isValidString(incoming().name, 1, 80) &&
+                       isValidString(incoming().phone, 5, 20) &&
+                       isValidOptionalString(incoming(), 'qualification', 80) &&
+                       isValidBoundedList(incoming(), 'assignedClassIds', 30) &&
+                       isValidBoundedList(incoming(), 'assignedSubjects', 30) &&
+                       incoming().canPublishNotices is bool &&
+                       incoming().canManageExams is bool &&
+                       incoming().canApproveLeaves is bool &&
+                       incoming().active is bool &&
+                       isValidOptionalString(incoming(), 'photoData', 300050) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isValidId(teacherId) &&
+                       (
+                         (
+                           isAdmin() &&
+                           isValidOptionalString(incoming(), 'userId', 128) &&
+                           isValidString(incoming().email, 3, 200) &&
+                           isValidString(incoming().name, 1, 80) &&
+                           isValidString(incoming().phone, 5, 20) &&
+                           isValidOptionalString(incoming(), 'qualification', 80) &&
+                           isValidBoundedList(incoming(), 'assignedClassIds', 30) &&
+                           isValidBoundedList(incoming(), 'assignedSubjects', 30) &&
+                           incoming().canPublishNotices is bool &&
+                           incoming().canManageExams is bool &&
+                           incoming().canApproveLeaves is bool &&
+                           incoming().active is bool &&
+                           isValidOptionalString(incoming(), 'photoData', 300050) &&
+                           isValidTimestamp(incoming().createdAt) &&
+                           isValidTimestamp(incoming().updatedAt)
+                         ) ||
+                         (
+                           isAuthorizedTeacher() &&
+                           existing().email == userEmailLower() &&
+                           incoming().email == existing().email &&
+                           incoming().createdAt == existing().createdAt &&
+                           isValidOptionalString(incoming(), 'photoData', 300050) &&
+                           isValidTimestamp(incoming().updatedAt) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['photoData', 'updatedAt'])
+                         )
+                       );
+      allow delete: if isAdmin() && isValidId(teacherId);
+    }
+
+    match /accountants/{accountantId} {
+      allow get, list: if isAdmin() || (hasVerifiedEmail() && resource.data.email == userEmailLower());
+      allow create, update: if isAdmin() &&
+                               isValidId(accountantId) &&
+                               isValidOptionalString(incoming(), 'userId', 128) &&
+                               isValidString(incoming().email, 3, 200) &&
+                               isValidString(incoming().name, 1, 80) &&
+                               isValidString(incoming().phone, 5, 20) &&
+                               isValidOptionalString(incoming(), 'qualification', 80) &&
+                               incoming().active is bool &&
+                               isValidOptionalString(incoming(), 'photoData', 300050) &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(accountantId);
+    }
+
+    match /students/{studentId} {
+      allow get, list: if isAdmin() || isAuthorizedAccountant() || isTeacherOf(resource.data) || isParentOf(resource.data);
+      allow create, update: if isAdmin() &&
+                               isValidId(studentId) &&
+                               isValidString(incoming().admissionNumber, 2, 30) &&
+                               isValidOptionalString(incoming(), 'admissionDate', 30) &&
+                               isValidOptionalString(incoming(), 'aadharNumber', 20) &&
+                               isValidString(incoming().fullName, 2, 80) &&
+                               isValidOptionalString(incoming(), 'classId', 128) &&
+                               isValidOptionalString(incoming(), 'className', 40) &&
+                               isValidOptionalString(incoming(), 'section', 20) &&
+                               isValidString(incoming().rollNumber, 1, 20) &&
+                               isValidString(incoming().academicSession, 2, 20) &&
+                               isValidOptionalString(incoming(), 'classTeacherName', 80) &&
+                               isValidString(incoming().parentName, 1, 80) &&
+                               isValidString(incoming().parentPhone, 5, 20) &&
+                               isValidOptionalString(incoming(), 'parentEmail', 120) &&
+                               isValidBoundedList(incoming(), 'parentUids', 5) &&
+                               isValidBoundedList(incoming(), 'teacherEmails', 20) &&
+                               isValidOptionalString(incoming(), 'photoData', 300050) &&
+                               isValidOptionalString(incoming(), 'busRouteId', 128) &&
+                               isValidOptionalString(incoming(), 'assignedBusId', 128) &&
+                               isValidOptionalString(incoming(), 'busStopName', 80) &&
+                               isValidOptionalString(incoming(), 'schoolId', 128) &&
+                               incoming().active is bool &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(studentId);
+    }
+
+    match /parentLinkRequests/{requestId} {
+      allow get, list: if isAdmin() || (isSignedIn() && resource.data.parentUid == request.auth.uid);
+      allow create: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       incoming().parentUid == request.auth.uid &&
+                       isValidString(incoming().parentName, 1, 80) &&
+                       isValidOptionalString(incoming(), 'parentEmail', 120) &&
+                       isValidString(incoming().parentPhone, 5, 20) &&
+                       isValidString(incoming().admissionNumber, 2, 30) &&
+                       incoming().status == 'pending' &&
+                       isValidOptionalString(incoming(), 'resolvedStudentId', 128) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isAdmin() &&
+                       isValidId(requestId) &&
+                       incoming().parentUid == existing().parentUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().status in ['pending', 'approved', 'rejected'] &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedStudentId', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+
+    match /attendance/{recordId} {
+      allow get: if isValidId(recordId) && (
+        isAdmin() ||
+        (resource == null && isAuthorizedTeacher()) ||
+        (resource != null && (isTeacherOf(resource.data) || isParentOf(resource.data)))
+      );
+      allow list: if isAdmin() || isTeacherOf(resource.data) || isParentOf(resource.data);
+      allow create: if isValidId(recordId) &&
+                       isValidString(incoming().studentId, 1, 128) &&
+                       isValidString(incoming().studentName, 1, 80) &&
+                       isValidOptionalString(incoming(), 'admissionNumber', 30) &&
+                       isValidOptionalString(incoming(), 'classId', 128) &&
+                       isValidOptionalString(incoming(), 'className', 60) &&
+                       isValidString(incoming().date, 8, 20) &&
+                       isValidString(incoming().monthKey, 6, 10) &&
+                       incoming().status in ['present', 'absent', 'late', 'holiday'] &&
+                       isValidOptionalString(incoming(), 'remarks', 240) &&
+                       incoming().markedByUid == request.auth.uid &&
+                       isValidString(incoming().markedByName, 1, 80) &&
+                       isValidBoundedList(incoming(), 'parentUids', 5) &&
+                       isValidOptionalString(incoming(), 'parentEmail', 120) &&
+                       isValidBoundedList(incoming(), 'teacherEmails', 20) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (isAdmin() || isTeacherOf(incoming()));
+      allow update: if isAdmin() &&
+                       isValidId(recordId) &&
+                       incoming().studentId == existing().studentId &&
+                       incoming().date == existing().date &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().status in ['present', 'absent', 'late', 'holiday'] &&
+                       incoming().markedByUid == request.auth.uid &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(recordId);
+    }
+
+    match /notices/{noticeId} {
+      allow get, list: if isAdmin() || (isSignedIn() && resource.data.published == true);
+      allow create: if isValidId(noticeId) &&
+                       isValidString(incoming().title, 2, 140) &&
+                       isValidString(incoming().body, 2, 4000) &&
+                       incoming().category in ['general', 'academic', 'urgent', 'event'] &&
+                       incoming().pinned is bool &&
+                       incoming().published is bool &&
+                       isValidString(incoming().targetClassId, 1, 128) &&
+                       isValidOptionalString(incoming(), 'targetClassName', 60) &&
+                       isValidOptionalString(incoming(), 'attachmentName', 120) &&
+                       isValidOptionalString(incoming(), 'attachmentUrl', 300050) &&
+                       isValidOptionalString(incoming(), 'attachmentType', 20) &&
+                       isValidOptionalString(incoming(), 'publishedDate', 30) &&
+                       isValidOptionalString(incoming(), 'scheduledFor', 30) &&
+                       incoming().authorUid == request.auth.uid &&
+                       isValidString(incoming().authorName, 1, 80) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (isAdmin() || isAuthorizedTeacher());
+      allow update: if isValidId(noticeId) &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().authorUid == existing().authorUid &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (isAdmin() || (isAuthorizedTeacher() && existing().authorUid == request.auth.uid));
+      allow delete: if isAdmin() && isValidId(noticeId);
+    }
+
+    match /feeStructures/{structureId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isAdmin() &&
+                               isValidId(structureId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().title, 2, 100) &&
+                               isValidString(incoming().academicSession, 2, 20) &&
+                               isValidOptionalString(incoming(), 'classId', 128) &&
+                               isValidOptionalString(incoming(), 'className', 40) &&
+                               incoming().tuitionFee is int && incoming().tuitionFee >= 0 &&
+                               incoming().transportFee is int && incoming().transportFee >= 0 &&
+                               incoming().labFee is int && incoming().labFee >= 0 &&
+                               incoming().examFee is int && incoming().examFee >= 0 &&
+                               incoming().totalAmount is int && incoming().totalAmount >= 0 &&
+                               isValidOptionalString(incoming(), 'dueDate', 30) &&
+                               isValidOptionalBoundedList(incoming(), 'dueMonths', 15) &&
+                               incoming().installmentsCount is int && incoming().installmentsCount >= 1 && incoming().installmentsCount <= 12 &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(structureId);
+    }
+
+    match /feeInvoices/{invoiceId} {
+      allow get, list: if isAdmin() || isAuthorizedAccountant() || isParentOf(resource.data);
+      allow create: if (isAdmin() || isAuthorizedAccountant()) &&
+                       isValidId(invoiceId) &&
+                       isValidString(incoming().studentId, 1, 128) &&
+                       isValidString(incoming().studentName, 1, 80) &&
+                       isValidOptionalString(incoming(), 'classId', 128) &&
+                       isValidOptionalString(incoming(), 'className', 60) &&
+                       isValidString(incoming().academicSession, 2, 20) &&
+                       isValidString(incoming().title, 2, 120) &&
+                       incoming().totalAmount is int && incoming().totalAmount >= 0 &&
+                       incoming().discountAmount is int && incoming().discountAmount >= 0 &&
+                       incoming().lateFeeAmount is int && incoming().lateFeeAmount >= 0 &&
+                       incoming().paidAmount is int && incoming().paidAmount >= 0 &&
+                       incoming().pendingAmount is int && incoming().pendingAmount >= 0 &&
+                       isValidOptionalString(incoming(), 'dueDate', 30) &&
+                       isValidOptionalBoundedList(incoming(), 'dueMonths', 15) &&
+                       incoming().status in ['pending', 'partial', 'paid'] &&
+                       isValidBoundedList(incoming(), 'parentUids', 5) &&
+                       isValidOptionalString(incoming(), 'parentEmail', 120) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if (isAdmin() || isAuthorizedAccountant()) &&
+                       isValidId(invoiceId) &&
+                       incoming().studentId == existing().studentId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().status in ['pending', 'partial', 'paid'] &&
+                       isValidOptionalBoundedList(incoming(), 'dueMonths', 15) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'pendingAmount', 'status', 'discountAmount', 'lateFeeAmount', 'dueDate', 'dueMonths', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(invoiceId);
+    }
+
+    match /feePayments/{paymentId} {
+      allow get, list: if isAdmin() || isAuthorizedAccountant() || isParentOf(resource.data);
+      allow create: if isValidId(paymentId) &&
+                       isValidString(incoming().invoiceId, 1, 128) &&
+                       isValidString(incoming().studentId, 1, 128) &&
+                       isValidString(incoming().studentName, 1, 80) &&
+                       incoming().amount is int && incoming().amount > 0 && incoming().amount <= 10000000 &&
+                       incoming().paymentMethod in ['razorpay', 'offline_cash', 'bank_transfer', 'upi'] &&
+                       isValidOptionalString(incoming(), 'razorpayOrderId', 120) &&
+                       isValidOptionalString(incoming(), 'razorpayPaymentId', 120) &&
+                       isValidOptionalString(incoming(), 'receiptNumber', 80) &&
+                       incoming().status in ['pending_verification', 'verified', 'failed', 'refunded'] &&
+                       isValidOptionalString(incoming(), 'remarks', 240) &&
+                       isValidOptionalString(incoming(), 'verifiedByUid', 128) &&
+                       isValidBoundedList(incoming(), 'parentUids', 5) &&
+                       isValidOptionalString(incoming(), 'parentEmail', 120) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (
+                         isAdmin() ||
+                         isAuthorizedAccountant() ||
+                         (isParentOf(incoming()) && incoming().parentUid == request.auth.uid && incoming().status == 'pending_verification')
+                       );
+      allow update: if (isAdmin() || isAuthorizedAccountant()) &&
+                       isValidId(paymentId) &&
+                       incoming().invoiceId == existing().invoiceId &&
+                       incoming().studentId == existing().studentId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().status in ['pending_verification', 'verified', 'failed', 'refunded'] &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'receiptNumber', 'verifiedByUid', 'remarks', 'razorpayOrderId', 'razorpayPaymentId', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(paymentId);
+    }
+
+    match /onlineClasses/{sessionId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create: if isValidId(sessionId) &&
+                       isSchoolId(incoming()) &&
+                       isValidString(incoming().title, 2, 120) &&
+                       isValidString(incoming().subject, 1, 60) &&
+                       isValidOptionalString(incoming(), 'classId', 128) &&
+                       isValidOptionalString(incoming(), 'className', 40) &&
+                       incoming().teacherUid == request.auth.uid &&
+                       isValidString(incoming().teacherName, 1, 80) &&
+                       isValidOptionalString(incoming(), 'meetingUrl', 500) &&
+                       isValidOptionalString(incoming(), 'recordedVideoUrl', 500) &&
+                       isValidOptionalString(incoming(), 'studyMaterialName', 120) &&
+                       isValidOptionalString(incoming(), 'studyMaterialUrl', 300050) &&
+                       isValidOptionalString(incoming(), 'scheduledDate', 30) &&
+                       isValidOptionalString(incoming(), 'startTime', 30) &&
+                       isValidOptionalString(incoming(), 'endTime', 30) &&
+                       incoming().status in ['upcoming', 'live', 'completed', 'recorded'] &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (isAdmin() || isAuthorizedTeacher());
+      allow update: if isValidId(sessionId) &&
+                       incoming().schoolId == existing().schoolId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (isAdmin() || (isAuthorizedTeacher() && existing().teacherUid == request.auth.uid));
+      allow delete: if isAdmin() && isValidId(sessionId);
+    }
+
+    match /homework/{homeworkId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create: if isValidId(homeworkId) &&
+                       isSchoolId(incoming()) &&
+                       isValidString(incoming().title, 2, 140) &&
+                       isValidString(incoming().description, 2, 2000) &&
+                       isValidString(incoming().subject, 1, 60) &&
+                       isValidOptionalString(incoming(), 'classId', 128) &&
+                       isValidOptionalString(incoming(), 'className', 40) &&
+                       isValidOptionalString(incoming(), 'dueDate', 30) &&
+                       isValidOptionalString(incoming(), 'attachmentName', 120) &&
+                       isValidOptionalString(incoming(), 'attachmentUrl', 300050) &&
+                       isValidOptionalString(incoming(), 'attachmentType', 20) &&
+                       incoming().teacherUid == request.auth.uid &&
+                       isValidString(incoming().teacherName, 1, 80) &&
+                       incoming().allowSubmission is bool &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (isAdmin() || isAuthorizedTeacher());
+      allow update: if isValidId(homeworkId) &&
+                       incoming().schoolId == existing().schoolId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (isAdmin() || (isAuthorizedTeacher() && existing().teacherUid == request.auth.uid));
+      allow delete: if isAdmin() || (isAuthorizedTeacher() && existing().teacherUid == request.auth.uid);
+    }
+
+    match /homeworkSubmissions/{submissionId} {
+      allow get, list: if isAdmin() || isTeacherOf(resource.data) || isParentOf(resource.data);
+      allow create: if isValidId(submissionId) &&
+                       isValidString(incoming().homeworkId, 1, 128) &&
+                       isValidOptionalString(incoming(), 'homeworkTitle', 140) &&
+                       isValidString(incoming().studentId, 1, 128) &&
+                       isValidString(incoming().studentName, 1, 80) &&
+                       isValidOptionalString(incoming(), 'classId', 128) &&
+                       incoming().parentUid == request.auth.uid &&
+                       request.auth.uid in incoming().parentUids &&
+                       isValidBoundedList(incoming(), 'parentUids', 5) &&
+                       isValidBoundedList(incoming(), 'teacherEmails', 20) &&
+                       isValidString(incoming().notes, 1, 1000) &&
+                       isValidOptionalString(incoming(), 'attachmentName', 120) &&
+                       isValidOptionalString(incoming(), 'attachmentUrl', 300050) &&
+                       incoming().status == 'submitted' &&
+                       isValidOptionalString(incoming(), 'teacherFeedback', 500) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isValidId(submissionId) &&
+                       incoming().homeworkId == existing().homeworkId &&
+                       incoming().studentId == existing().studentId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().status in ['submitted', 'reviewed'] &&
+                       (isAdmin() || isTeacherOf(existing())) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'teacherFeedback', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(submissionId);
+    }
+
+    match /examinations/{examId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isAdmin() &&
+                               isValidId(examId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().title, 2, 120) &&
+                               isValidString(incoming().academicSession, 2, 20) &&
+                               isValidOptionalString(incoming(), 'classId', 128) &&
+                               isValidOptionalString(incoming(), 'className', 40) &&
+                               isValidOptionalString(incoming(), 'startDate', 30) &&
+                               isValidOptionalString(incoming(), 'endDate', 30) &&
+                               incoming().maxMarksPerSubject is int && incoming().maxMarksPerSubject >= 1 && incoming().maxMarksPerSubject <= 1000 &&
+                               isValidOptionalString(incoming(), 'gradingScale', 120) &&
+                               incoming().published is bool &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(examId);
+    }
+
+    match /examResults/{resultId} {
+      allow get: if isValidId(resultId) && (
+        isAdmin() ||
+        (resource == null && isAuthorizedTeacher()) ||
+        (resource != null && (
+          isTeacherOf(resource.data) ||
+          (isParentOf(resource.data) && resource.data.published == true)
+        ))
+      );
+      allow list: if isAdmin() ||
+                    isTeacherOf(resource.data) ||
+                    (isParentOf(resource.data) && resource.data.published == true);
+      allow create: if isValidId(resultId) &&
+                       isValidString(incoming().examId, 1, 128) &&
+                       isValidString(incoming().examTitle, 2, 120) &&
+                       isValidString(incoming().studentId, 1, 128) &&
+                       isValidString(incoming().studentName, 1, 80) &&
+                       isValidOptionalString(incoming(), 'classId', 128) &&
+                       isValidOptionalString(incoming(), 'className', 60) &&
+                       incoming().published is bool &&
+                       incoming().subjectMarks is map &&
+                       incoming().totalObtained is int && incoming().totalObtained >= 0 &&
+                       incoming().totalMaximum is int && incoming().totalMaximum >= 1 &&
+                       incoming().percentage is number && incoming().percentage >= 0 && incoming().percentage <= 100 &&
+                       isValidString(incoming().grade, 1, 10) &&
+                       isValidOptionalString(incoming(), 'remarks', 300) &&
+                       isValidBoundedList(incoming(), 'parentUids', 5) &&
+                       isValidOptionalString(incoming(), 'parentEmail', 120) &&
+                       isValidBoundedList(incoming(), 'teacherEmails', 20) &&
+                       incoming().enteredByUid == request.auth.uid &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (isAdmin() || (isTeacherOf(incoming()) && incoming().published == false));
+      allow update: if isValidId(resultId) &&
+                       incoming().examId == existing().examId &&
+                       incoming().studentId == existing().studentId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().published is bool &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       (
+                         isAdmin() ||
+                         (isTeacherOf(existing()) && existing().published == false && incoming().published == false && incoming().enteredByUid == request.auth.uid)
+                       );
+      allow delete: if isAdmin() && isValidId(resultId);
+    }
+
+    match /buses/{busId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isSchoolAdminFor(incoming().schoolId) &&
+                               isValidId(busId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().busNumber, 1, 30) &&
+                               isValidOptionalString(incoming(), 'vehicleRegNumber', 40) &&
+                               incoming().capacity is int && incoming().capacity >= 1 && incoming().capacity <= 120 &&
+                               isValidString(incoming().driverName, 1, 80) &&
+                               isValidString(incoming().driverPhone, 5, 20) &&
+                               isValidOptionalString(incoming(), 'attendantName', 80) &&
+                               isValidOptionalString(incoming(), 'gpsDeviceId', 80) &&
+                               isValidOptionalString(incoming(), 'assignedDriverId', 128) &&
+                               isValidOptionalString(incoming(), 'assignedDriverUid', 128) &&
+                               isValidOptionalString(incoming(), 'assignedDriverEmail', 200) &&
+                               (!('gpsSourceMode' in incoming()) || incoming().gpsSourceMode in ['DRIVER_ONLY', 'HARDWARE_ONLY', 'BOTH']) &&
+                               (!('primaryGpsSource' in incoming()) || incoming().primaryGpsSource in ['driver_phone', 'hardware_tracker']) &&
+                               (!('freshnessThresholdSec' in incoming()) || (incoming().freshnessThresholdSec is int && incoming().freshnessThresholdSec >= 10 && incoming().freshnessThresholdSec <= 600)) &&
+                               isValidOptionalString(incoming(), 'activeTripId', 128) &&
+                               (!('activeTripStatus' in incoming()) || incoming().activeTripStatus in ['idle', 'active', 'ended', 'force_ended']) &&
+                               (!('activeGpsSource' in incoming()) || incoming().activeGpsSource in ['', 'driver_phone', 'hardware_tracker']) &&
+                               isValidOptionalBoundedList(incoming(), 'authorizedParentUids', 500) &&
+                               incoming().gpsActive is bool &&
+                               (!('currentLat' in incoming()) || incoming().currentLat is number) &&
+                               (!('currentLng' in incoming()) || incoming().currentLng is number) &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isSchoolAdminFor(existing().schoolId) && isValidId(busId);
+    }
+
+    match /transportRoutes/{routeId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isSchoolAdminFor(incoming().schoolId) &&
+                               isValidId(routeId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().routeName, 2, 100) &&
+                               isValidString(incoming().busId, 1, 128) &&
+                               isValidOptionalString(incoming(), 'busNumber', 30) &&
+                               isValidOptionalString(incoming(), 'driverName', 80) &&
+                               isValidOptionalString(incoming(), 'driverPhone', 20) &&
+                               isValidBoundedList(incoming(), 'pickupPoints', 30) &&
+                               (!('stops' in incoming()) || (incoming().stops is list && incoming().stops.size() <= 40)) &&
+                               isValidOptionalString(incoming(), 'dropTimings', 80) &&
+                               incoming().monthlyFee is int && incoming().monthlyFee >= 0 &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isSchoolAdminFor(existing().schoolId) && isValidId(routeId);
+    }
+
+    match /driverInvites/{inviteEmail} {
+      allow get: if isValidId(inviteEmail) &&
+                    (isAdmin() || (hasVerifiedEmail() && inviteEmail == userEmailLower()));
+      allow list: if isAdmin();
+      allow create: if isSchoolAdminFor(incoming().schoolId) &&
+                       isValidId(inviteEmail) &&
+                       isSchoolId(incoming()) &&
+                       isValidString(incoming().email, 3, 200) &&
+                       incoming().email == inviteEmail &&
+                       isValidString(incoming().name, 1, 100) &&
+                       isValidOptionalString(incoming(), 'phone', 20) &&
+                       isValidString(incoming().driverId, 1, 128) &&
+                       isValidOptionalString(incoming(), 'licenseNumber', 60) &&
+                       isValidOptionalString(incoming(), 'assignedBusId', 128) &&
+                       incoming().active is bool &&
+                       isValidOptionalString(incoming(), 'photoData', 300050) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isValidId(inviteEmail) &&
+                       (
+                         (
+                           isSchoolAdminFor(incoming().schoolId) &&
+                           isSchoolId(incoming()) &&
+                           isValidString(incoming().email, 3, 200) &&
+                           incoming().email == inviteEmail &&
+                           isValidString(incoming().name, 1, 100) &&
+                           isValidOptionalString(incoming(), 'phone', 20) &&
+                           isValidString(incoming().driverId, 1, 128) &&
+                           isValidOptionalString(incoming(), 'licenseNumber', 60) &&
+                           isValidOptionalString(incoming(), 'assignedBusId', 128) &&
+                           incoming().active is bool &&
+                           isValidOptionalString(incoming(), 'photoData', 300050) &&
+                           isValidTimestamp(incoming().createdAt) &&
+                           isValidTimestamp(incoming().updatedAt)
+                         ) ||
+                         (
+                           hasVerifiedEmail() &&
+                           inviteEmail == userEmailLower() &&
+                           existing().active == true &&
+                           incoming().email == existing().email &&
+                           incoming().createdAt == existing().createdAt &&
+                           isValidOptionalString(incoming(), 'photoData', 300050) &&
+                           isValidTimestamp(incoming().updatedAt) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['photoData', 'updatedAt'])
+                         )
+                       );
+      allow delete: if isSchoolAdminFor(existing().schoolId);
+    }
+
+    match /drivers/{driverId} {
+      allow get, list: if isSchoolAdminFor(resource.data.schoolId) ||
+                          (hasVerifiedEmail() && resource.data.email == userEmailLower() && isSchoolId(resource.data));
+      allow create, update: if isSchoolAdminFor(incoming().schoolId) &&
+                               isValidId(driverId) &&
+                               isSchoolId(incoming()) &&
+                               isValidOptionalString(incoming(), 'userId', 128) &&
+                               isValidString(incoming().email, 3, 200) &&
+                               isValidString(incoming().name, 1, 80) &&
+                               isValidString(incoming().phone, 5, 20) &&
+                               isValidOptionalString(incoming(), 'licenseNumber', 60) &&
+                               isValidOptionalString(incoming(), 'assignedBusId', 128) &&
+                               incoming().active is bool &&
+                               isValidOptionalString(incoming(), 'photoData', 300050) &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isSchoolAdminFor(existing().schoolId) && isValidId(driverId);
+    }
+
+    match /gpsDevices/{deviceId} {
+      allow get, list: if isSchoolAdminFor(resource.data.schoolId);
+      allow create, update, delete: if false; // Managed exclusively via verified Cloud Functions (registerGpsDevice)
+    }
+
+    match /busTrips/{tripId} {
+      allow get, list: if isSchoolAdminFor(resource.data.schoolId) ||
+                          (isAuthorizedDriverForSchool(resource.data.schoolId) && resource.data.driverUid == request.auth.uid) ||
+                          (isSignedIn() && isSchoolId(resource.data) && 'authorizedParentUids' in resource.data && request.auth.uid in resource.data.authorizedParentUids);
+      allow create, update, delete: if false; // Managed exclusively via verified Cloud Functions (startBusTrip / endBusTrip / adminForceEndTrip)
+    }
+
+    match /failoverEvents/{eventId} {
+      allow get, list: if isSchoolAdminFor(resource.data.schoolId);
+      allow create, update, delete: if false; // Immutable backend failover log
+    }
+
+    match /timetables/{timetableId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isAdmin() &&
+                               isValidId(timetableId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().classId, 1, 128) &&
+                               isValidOptionalString(incoming(), 'className', 40) &&
+                               isValidString(incoming().dayOfWeek, 3, 20) &&
+                               isValidBoundedList(incoming(), 'periods', 12) &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(timetableId);
+    }
+
+    match /leaveApplications/{leaveId} {
+      allow get, list: if isAdmin() || isTeacherOf(resource.data) || isParentOf(resource.data);
+      allow create: if isValidId(leaveId) &&
+                       isValidString(incoming().studentId, 1, 128) &&
+                       isValidString(incoming().studentName, 1, 80) &&
+                       isValidOptionalString(incoming(), 'classId', 128) &&
+                       isValidOptionalString(incoming(), 'className', 60) &&
+                       incoming().parentUid == request.auth.uid &&
+                       isValidString(incoming().parentName, 1, 80) &&
+                       request.auth.uid in incoming().parentUids &&
+                       isValidBoundedList(incoming(), 'parentUids', 5) &&
+                       isValidBoundedList(incoming(), 'teacherEmails', 20) &&
+                       isValidString(incoming().fromDate, 4, 30) &&
+                       isValidString(incoming().toDate, 4, 30) &&
+                       isValidString(incoming().reason, 3, 500) &&
+                       isValidOptionalString(incoming(), 'attachmentName', 120) &&
+                       isValidOptionalString(incoming(), 'attachmentUrl', 300050) &&
+                       incoming().status == 'pending' &&
+                       isValidOptionalString(incoming(), 'reviewedByUid', 128) &&
+                       isValidOptionalString(incoming(), 'reviewerNote', 300) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isValidId(leaveId) &&
+                       incoming().studentId == existing().studentId &&
+                       incoming().createdAt == existing().createdAt &&
+                       existing().status == 'pending' &&
+                       incoming().status in ['approved', 'rejected'] &&
+                       (isAdmin() || isTeacherOf(existing())) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewerNote', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(leaveId);
+    }
+
+    match /events/{eventId} {
+      allow get, list: if isSignedIn() && isSchoolId(resource.data);
+      allow create, update: if isAdmin() &&
+                               isValidId(eventId) &&
+                               isSchoolId(incoming()) &&
+                               isValidString(incoming().title, 2, 120) &&
+                               isValidOptionalString(incoming(), 'description', 1000) &&
+                               isValidString(incoming().eventDate, 4, 30) &&
+                               isValidOptionalString(incoming(), 'timeRange', 40) &&
+                               isValidOptionalString(incoming(), 'location', 120) &&
+                               isValidOptionalString(incoming(), 'category', 40) &&
+                               isValidOptionalString(incoming(), 'targetClassId', 128) &&
+                               isValidTimestamp(incoming().createdAt) &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(eventId);
+    }
+
+    match /notifications/{notifId} {
+      allow get, list: if isAdmin() ||
+                          (isSignedIn() && (
+                            resource.data.targetUid == request.auth.uid ||
+                            resource.data.targetUid == 'ALL' ||
+                            (userEmailLower() != '' && 'targetEmail' in resource.data && resource.data.targetEmail == userEmailLower())
+                          ));
+      allow create: if isValidId(notifId) &&
+                       isValidString(incoming().title, 1, 120) &&
+                       isValidString(incoming().body, 1, 500) &&
+                       isValidString(incoming().type, 1, 40) &&
+                       isValidString(incoming().targetUid, 1, 128) &&
+                       isValidOptionalString(incoming(), 'targetEmail', 120) &&
+                       isValidString(incoming().targetRole, 1, 40) &&
+                       isValidString(incoming().targetClassId, 1, 128) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       (isAdmin() || isAuthorizedTeacher() || isAuthorizedAccountant());
+      allow update, delete: if isAdmin() && isValidId(notifId);
+    }
+
+    match /auditLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(logId) &&
+                       isSignedIn() &&
+                       incoming().actorUid == request.auth.uid &&
+                       isValidOptionalString(incoming(), 'actorEmail', 200) &&
+                       isValidString(incoming().actorRole, 1, 40) &&
+                       isValidString(incoming().action, 1, 60) &&
+                       isValidString(incoming().targetCollection, 1, 60) &&
+                       isValidString(incoming().targetDocId, 1, 128) &&
+                       isValidString(incoming().summary, 1, 300) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       (isAdmin() || isAuthorizedTeacher() || isAuthorizedAccountant());
+      allow update, delete: if false;
+    }
+  }
+}

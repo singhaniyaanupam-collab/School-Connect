@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">ST. John\'s School</string>
+    <string name="driver_mode_title">Driver Mode</string>
+    <string name="driver_start_trip">Start Trip</string>
+    <string name="driver_end_trip">End Trip</string>
+    <string name="driver_tracking_notif_channel">Live Bus Trip Tracking</string>
+    <string name="driver_tracking_notif_title">Live Bus GPS Active</string>
+    <string name="driver_tracking_notif_body">Sharing live bus location during your active trip.</string>
+    <string name="driver_location_rationale">ST. John\'s School needs your device location only while an active bus trip is running so parents and school admins can track the assigned bus.</string>
+</resources>
